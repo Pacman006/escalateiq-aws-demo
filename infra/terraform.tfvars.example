@@ -1,0 +1,11 @@
+aws_region = "us-east-1"
+resource_prefix = "escalateiq"
+monthly_budget_limit_usd = 5
+alert_email = "" # Set a recipient to receive P1, DLQ, and budget alerts by email.
+model_id = "us.anthropic.claude-haiku-4-5-20251001-v1:0"
+model_destination_regions = ["us-east-1", "us-east-2", "us-west-2"]
+github_repo = "Pacman006/escalateiq-aws-demo"
+enable_github_oidc = false
+create_github_oidc_provider = false
+state_bucket = "" # Set to the existing backend bucket when enabling OIDC.
+state_key = "escalateiq/terraform.tfstate"

@@ -1,0 +1,106 @@
+name: EscalateIQ CI/CD
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: Apply the saved plan and send a signed smoke ticket
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  TF_IN_AUTOMATION: "1"
+  TERRAFORM_VERSION: "1.11.4"
+  TRIVY_VERSION: "0.77.0"
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: hashicorp/setup-terraform@v4.0.1
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+      - name: Set up Python
+        run: bash scripts/setup.sh
+      - name: Lint and test offline
+        run: |
+          .venv/bin/ruff check .
+          .venv/bin/ruff format --check .
+          .venv/bin/python -m pytest -q
+          shellcheck scripts/*.sh
+      - name: Package Lambda functions
+        run: bash scripts/package.sh
+      - name: Check Terraform format and validate without the backend
+        run: |
+          terraform -chdir=infra fmt -check -recursive
+          terraform -chdir=infra init -backend=false -input=false -lockfile=readonly
+          terraform -chdir=infra validate
+      - name: Scan Terraform for high and critical misconfigurations
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          archive="trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          release="https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}"
+          curl --fail --silent --show-error --location --retry 2 --remote-name "$release/$archive"
+          printf '%s  %s\n' c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6 \
+            "$archive" | sha256sum --check --strict
+          tar -xzf "$archive" trivy
+          ./trivy config --exit-code 1 --severity HIGH,CRITICAL "$GITHUB_WORKSPACE/infra"
+
+  release:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    needs: verify
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: escalateiq-terraform
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+      TF_STATE_REGION: ${{ vars.TF_STATE_REGION }}
+      TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+      TF_STATE_KEY: ${{ vars.TF_STATE_KEY || 'escalateiq/terraform.tfstate' }}
+      TF_VAR_enable_github_oidc: "true"
+      TF_VAR_create_github_oidc_provider: ${{ vars.CREATE_GITHUB_OIDC_PROVIDER || 'false' }}
+      TF_VAR_github_repo: ${{ github.repository }}
+      TF_VAR_resource_prefix: ${{ vars.RESOURCE_PREFIX || 'escalateiq' }}
+      TF_VAR_monthly_budget_limit_usd: ${{ vars.MONTHLY_BUDGET_LIMIT_USD || '5' }}
+      TF_VAR_model_id: ${{ vars.BEDROCK_MODEL_ID || 'us.anthropic.claude-haiku-4-5-20251001-v1:0' }}
+      TF_VAR_model_destination_regions: ${{ vars.BEDROCK_MODEL_DESTINATION_REGIONS || '["us-east-1","us-east-2","us-west-2"]' }}
+      TF_VAR_alert_email: ${{ secrets.ALERT_EMAIL }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: hashicorp/setup-terraform@v4.0.1
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+      - run: bash scripts/setup.sh
+      - uses: aws-actions/configure-aws-credentials@v6.3.2
+        with:
+          role-to-assume: ${{ secrets.AWS_TERRAFORM_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: escalateiq-github-${{ github.run_id }}
+      - name: Initialize and plan
+        run: bash scripts/deploy.sh
+      - name: Apply the saved plan
+        if: inputs.apply
+        run: terraform -chdir=infra apply -input=false -lock-timeout=2m ../build/deploy.tfplan
+      - name: Verify the HTTP 202 response
+        if: inputs.apply
+        run: bash scripts/drill_and_test.sh --smoke

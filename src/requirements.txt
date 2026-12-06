@@ -1,0 +1,9 @@
+# Bundle a tested SDK with Lambda rather than depending on the managed runtime version.
+# Pins include transitive dependencies so identical inputs produce identical ZIPs.
+boto3==1.42.70
+botocore==1.42.70
+jmespath==1.0.1
+python-dateutil==2.9.0.post0
+s3transfer==0.16.0
+six==1.17.0
+urllib3==2.6.3
